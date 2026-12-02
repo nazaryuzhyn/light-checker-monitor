@@ -186,7 +186,8 @@ def _outage_line(outage: Outage) -> str:
 def _outage_list(schedule: DaySchedule) -> str:
     if not schedule.has_outages:
         return "Відключень не заплановано"
-    return "\n".join(f"• {_outage_line(outage)}" for outage in schedule.outages)
+    lines = (f"• {_outage_line(outage)}" for outage in schedule.outages)
+    return "\n".join(["Без світла:", *lines])
 
 
 def _day_name(schedule: DaySchedule) -> str:

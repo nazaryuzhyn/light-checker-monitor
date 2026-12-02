@@ -15,7 +15,7 @@ def test_a_new_day_is_announced_once():
     seen = {}
 
     assert schedule_notices(seen, [DAY]) == [
-        "📅 *Зʼявився графік на сьогодні*\n\n• 13:30 – 17:30 · можливо з 13:00 до 18:00"
+        "📅 *Зʼявився графік на сьогодні*\n\nБез світла:\n• 13:30 – 17:30 · можливо з 13:00 до 18:00"
     ]
     assert schedule_notices(seen, [DAY]) == []
 
@@ -24,7 +24,7 @@ def test_a_changed_day_is_announced():
     seen = {DAY.day: schedule((ON, 24)).levels}
 
     assert schedule_notices(seen, [DAY]) == [
-        "🔄 *Графік на сьогодні змінився*\n\n• 13:30 – 17:30 · можливо з 13:00 до 18:00"
+        "🔄 *Графік на сьогодні змінився*\n\nБез світла:\n• 13:30 – 17:30 · можливо з 13:00 до 18:00"
     ]
 
 

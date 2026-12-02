@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timedelta
+from itertools import product
 from typing import Literal
 
 import httpx
@@ -26,8 +27,7 @@ Day = Literal["today", "tomorrow"]
 SECONDS_PER_DAY = 86400
 
 # One hourly status from the feed expands into two half-hour slots. The half-hour
-# codes name one half only; None marks the other one, which the oblenergo's own
-# schedule shows continuing the neighbouring hour.
+# codes name one half only; None marks the other one, worked out in _expand_hours.
 _HOURLY_MAP: dict[str, tuple[PowerLevel | None, PowerLevel | None]] = {
     "yes": (PowerLevel.ON, PowerLevel.ON),
     "no": (PowerLevel.OFF, PowerLevel.OFF),
@@ -91,19 +91,84 @@ def _day_key(raw: dict, day: Day) -> str | None:
     return None
 
 
-def _half(level: PowerLevel | None, neighbour: str | None) -> PowerLevel:
-    if level is not None:
-        return level
-    return PowerLevel.OFF if neighbour == "no" else PowerLevel.ON
+# Unsaid halves this close together are searched as one; longer runs have never
+# appeared and would make the search slow, so they keep the plain reading.
+MAX_UNSAID_RUN = 8
+
+
+def _breaks_shape(levels: list[PowerLevel], run: list[int]) -> bool:
+    """Whether the halves of `run` break the shape the oblenergo draws outages in.
+
+    It marks only the 30 minutes on either side of an outage as "maybe" (checked
+    against its app on 20.11 and 02.12.2026): light never touches an outage directly,
+    and every "maybe" away from the day's edges touches one.
+    """
+    last = len(levels) - 1
+    for i in range(max(run[0] - 1, 0), min(run[-1] + 2, last + 1)):
+        if (
+            i < last
+            and (i in run or i + 1 in run)
+            and {levels[i], levels[i + 1]} == {PowerLevel.ON, PowerLevel.OFF}
+        ):
+            return True
+        if (
+            levels[i] is PowerLevel.MAYBE
+            and 0 < i < last
+            and (i - 1 in run or i + 1 in run)
+            and PowerLevel.OFF not in (levels[i - 1], levels[i + 1])
+        ):
+            return True
+    return False
+
+
+def _unsaid_runs(unsaid: list[int]) -> list[list[int]]:
+    """Unsaid halves at most one half apart, which constrain each other."""
+    runs: list[list[int]] = []
+    for i in unsaid:
+        if runs and i - runs[-1][-1] <= 2:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return runs
 
 
 def _expand_hours(hours: dict) -> tuple[PowerLevel, ...]:
-    levels: list[PowerLevel] = []
+    halves: list[PowerLevel | None] = []
     for hour in range(1, 25):
         status = hours.get(str(hour), "yes")
-        first, second = _HOURLY_MAP.get(status, (PowerLevel.ON, PowerLevel.ON))
-        levels.append(_half(first, hours.get(str(hour - 1))))
-        levels.append(_half(second, hours.get(str(hour + 1))))
+        halves.extend(_HOURLY_MAP.get(status, (PowerLevel.ON, PowerLevel.ON)))
+    unsaid = [i for i, level in enumerate(halves) if level is None]
+
+    # The plain reading: an unsaid half is light unless the neighbouring hour is off.
+    levels = list(halves)
+    for i in unsaid:
+        hour = i // 2 + 1
+        neighbour = hours.get(str(hour - 1 if i % 2 == 0 else hour + 1))
+        levels[i] = PowerLevel.OFF if neighbour == "no" else PowerLevel.ON
+
+    # The feed squeezes (maybe, off) and (maybe, on) into one code. Where the plain
+    # reading breaks the oblenergo's shape, take the reading that keeps it with the
+    # fewest changes; if none does, the plain reading stays. Only the halves next to
+    # a "maybe" are in question: "first"/"second" say plainly which half is out.
+    beside_maybe = [i for i in unsaid if halves[i ^ 1] is PowerLevel.MAYBE]
+    edges = (0, len(levels) - 1)
+    for run in _unsaid_runs(beside_maybe):
+        if len(run) > MAX_UNSAID_RUN or not _breaks_shape(levels, run):
+            continue
+        best: tuple[tuple[int, int], list[PowerLevel]] | None = None
+        for choice in product((PowerLevel.ON, PowerLevel.OFF), repeat=len(run)):
+            trial = levels.copy()
+            for i, level in zip(run, choice):
+                trial[i] = level
+            if _breaks_shape(trial, run):
+                continue
+            changes = sum(trial[i] is not levels[i] for i in run)
+            # On a tie, an outage that spills over midnight is the last resort.
+            spills = sum(trial[i] is PowerLevel.OFF for i in run if i in edges)
+            if best is None or (changes, spills) < best[0]:
+                best = ((changes, spills), trial)
+        if best is not None:
+            levels = best[1]
     return tuple(levels)
 
 
