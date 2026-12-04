@@ -36,11 +36,43 @@ jobs:
             set -e
             cd /home/light-checker-monitor
             git pull --ff-only
-            docker compose up --build -d
-            # "up -d" returns once the container exists; wait until the app answers.
-            for attempt in $(seq 1 20); do
-              curl -fsS -o /dev/null localhost:8000/status && exit 0
-              sleep 3
-            done
-            echo "The app did not come up" >&2
+            # Two builds of the bot are kept: "latest", which has passed /status, and
+            # "previous", the one that ran before it. Tags move only after the outcome
+            # is known, and only this project's builds are ever removed.
+            app=light-checker-monitor-app
+            image_id() { docker image inspect -f '{{.Id}}' "$app:$1" 2>/dev/null || true; }
+            old=$(image_id latest)
+            prev=$(image_id previous)
+            docker compose build app
+            new=$(image_id latest)
+            changed=
+            if [ -n "$old" ] && [ "$old" != "$new" ]; then changed=1; fi
+
+            healthy() {
+              for attempt in $(seq 1 20); do
+                curl -fsS -o /dev/null localhost:8000/status && return 0
+                sleep 3
+              done
+              return 1
+            }
+
+            if docker compose up -d && healthy; then
+              if [ -n "$changed" ]; then
+                docker tag "$old" "$app:previous"
+                case "$prev" in
+                  ""|"$old"|"$new") ;;
+                  *) docker rmi "$prev" || echo "Could not remove the build before previous" >&2 ;;
+                esac
+              fi
+              exit 0
+            fi
+
+            echo "The app did not come up; going back to the build that ran before" >&2
+            if [ -n "$changed" ]; then
+              docker tag "$old" "$app:latest"
+              docker compose up -d --no-build app
+              if [ "$new" != "$prev" ]; then
+                docker rmi "$new" || echo "Could not remove the failed build" >&2
+              fi
+            fi
             exit 1
