@@ -137,6 +137,7 @@ class DaySchedule:
     levels: tuple[PowerLevel, ...]
     updated_at: str
     is_today: bool
+    source: str = "feed"  # "feed" or "oblenergo"; they read half hours differently
 
     @cached_property
     def segments(self) -> tuple[Segment, ...]:

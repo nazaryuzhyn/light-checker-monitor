@@ -1,9 +1,11 @@
-"""Fetching and parsing the upstream outage feed."""
+"""Where the bot gets its schedule: the oblenergo first, the community feed as a fallback."""
 
 import asyncio
 import logging
 import time
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from itertools import product
 from typing import Literal
 
@@ -11,6 +13,7 @@ import httpx
 
 from app.config import settings
 from app.core.timeutil import KYIV_TZ, now_kyiv
+from app.services.schedule import toe
 from app.services.schedule.models import (
     SLOTS_PER_DAY,
     DaySchedule,
@@ -22,6 +25,14 @@ log = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 5
 CACHE_TTL = 300  # the feed is refreshed a few times a day; polling it harder is waste
 RETRY_AFTER_FAILURE = 60  # a feed that is down would otherwise cost every request the timeout
+TOE_TRUSTED_FOR = 2 * 3600  # how long the oblenergo's last answer outranks the feed
+TOE_CACHE_TTL = 600  # at most one request to the oblenergo per 10 minutes
+# After a failure the next try waits 10, 20, 40 minutes, then an hour, or as long as
+# the service asks: never sooner than when all is well, since retrying faster is how
+# a short limit becomes a ban.
+TOE_FIRST_PAUSE = TOE_CACHE_TTL
+TOE_MAX_PAUSE = 3600
+TOE_MAX_RETRY_AFTER = 24 * 3600  # a service asking for longer is waited out by a restart anyway
 
 Day = Literal["today", "tomorrow"]
 SECONDS_PER_DAY = 86400
@@ -42,6 +53,14 @@ _cached: dict | None = None
 _cached_at: float = 0.0
 _failed_at: float = float("-inf")
 _lock = asyncio.Lock()
+
+# By date: the levels (None for a withdrawn day) and the publication time.
+ToeDays = dict[date, tuple[tuple[PowerLevel, ...] | None, str]]
+_toe_days: ToeDays | None = None
+_toe_at: float = 0.0
+_toe_failures: int = 0
+_toe_paused_until: float = float("-inf")
+_toe_lock = asyncio.Lock()
 
 
 async def fetch_raw(*, force: bool = False) -> dict | None:
@@ -210,23 +229,147 @@ def _parse_day(raw: dict, day: Day) -> DaySchedule | None:
     )
 
 
-async def get_day(day: Day = "today", *, force: bool = False) -> DaySchedule | None:
-    raw = await fetch_raw(force=force)
-    return parse_day(raw, day) if raw else None
+async def _fetch_toe() -> ToeDays | None:
+    """The oblenergo's days for the household; its last good answer while it fails."""
+    global _toe_days, _toe_at, _toe_failures, _toe_paused_until
+
+    path, group = toe.address_path(), primary_group()
+    if path is None or group is None:
+        return None
+
+    async with _toe_lock:
+        now = time.monotonic()
+        fresh = _toe_days is not None and now - _toe_at < TOE_CACHE_TTL
+        if fresh or now < _toe_paused_until:
+            return _toe_days
+        try:
+            _toe_days = await toe.fetch(
+                path, group_label(group), REQUEST_TIMEOUT, require_group=_toe_days is None
+            )
+            _toe_at = time.monotonic()
+            _toe_failures = 0
+        except Exception as error:
+            _toe_failures += 1
+            response = getattr(error, "response", None)
+            pause = max(min(TOE_FIRST_PAUSE * 2 ** (_toe_failures - 1), TOE_MAX_PAUSE), _retry_after(response))
+            _toe_paused_until = time.monotonic() + pause
+            # Never the message of an HTTP error: it quotes the URL, which holds the address.
+            detail = str(error) if isinstance(error, toe.UnexpectedAnswer) else getattr(response, "status_code", "")
+            log.warning(
+                "Failed to fetch the oblenergo's schedule: %s %s; next try in %d s",
+                type(error).__name__, detail, pause,
+            )
+        return _toe_days
+
+
+def _retry_after(response) -> int:
+    """Seconds a 429 or 503 asks to wait (in seconds or as a date), or 0."""
+    try:
+        value = str(response.headers.get("Retry-After", "")).strip()
+        if value.isascii() and value.isdigit():
+            seconds = int(value)
+        else:
+            seconds = int((parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+    except Exception:  # absent, malformed or naive: no wish to honour
+        return 0
+    return min(max(seconds, 0), TOE_MAX_RETRY_AFTER)
+
+
+def _wanted(day: Day) -> date:
+    return now_kyiv().date() + timedelta(days=1 if day == "tomorrow" else 0)
+
+
+def _toe_day(days: ToeDays, day: Day) -> DaySchedule | None:
+    wanted = _wanted(day)
+    levels, published = days.get(wanted, (None, ""))
+    if levels is None:
+        return None
+    return DaySchedule(
+        day=wanted,
+        group=primary_group() or "",
+        levels=levels,
+        updated_at=published,
+        is_today=day == "today",
+        source="oblenergo",
+    )
+
+
+@dataclass(frozen=True)
+class Days:
+    """Today's and tomorrow's schedules; each says which source it came from."""
+
+    today: DaySchedule | None
+    tomorrow: DaySchedule | None
+
+    def __getitem__(self, day: Day) -> DaySchedule | None:
+        return self.today if day == "today" else self.tomorrow
+
+
+async def load_days() -> Days | None:
+    """The schedules, or None when no source has answered.
+
+    The oblenergo's last answer is kept through its failures for TOE_TRUSTED_FOR,
+    because the feed lags behind. After that each day comes from whichever source
+    published it later, so a stalled feed cannot bring back a withdrawn outage.
+    """
+    toe_days = await _fetch_toe()
+    mine = Days(_toe_day(toe_days, "today"), _toe_day(toe_days, "tomorrow")) if toe_days is not None else None
+    if mine is not None and time.monotonic() - _toe_at <= TOE_TRUSTED_FOR:
+        return mine
+
+    raw = await fetch_raw()
+    feed = Days(parse_day(raw, "today"), parse_day(raw, "tomorrow")) if raw is not None else None
+    if mine is None:
+        return feed
+    if feed is None:
+        # An old answer that holds no day would read as "not published" — it is not.
+        return mine if mine.today or mine.tomorrow else None
+    return Days(*(_later(mine[day], feed[day], _withdrawn_at(toe_days, day)) for day in ("today", "tomorrow")))
+
+
+def _later(mine: DaySchedule | None, feed: DaySchedule | None, withdrawn_at: datetime | None) -> DaySchedule | None:
+    """The version published later; the oblenergo's when that cannot be told."""
+    if mine is None:
+        if feed is not None and withdrawn_at is not None and _published(feed.updated_at) <= withdrawn_at:
+            return None  # the oblenergo withdrew the day after the feed's copy was made
+        return feed
+    if feed is None:
+        return mine
+    return feed if _published(feed.updated_at) > _published(mine.updated_at) else mine
+
+
+def _withdrawn_at(days: ToeDays, day: Day) -> datetime | None:
+    levels, published = days.get(_wanted(day), (None, ""))
+    return _published(published) if published and levels is None else None
+
+
+def _published(stamp: str) -> datetime:
+    try:
+        return datetime.strptime(stamp.strip(), "%d.%m.%Y %H:%M")
+    except ValueError:
+        return datetime.min
+
+
+async def get_day(day: Day = "today") -> DaySchedule | None:
+    days = await load_days()
+    return days[day] if days else None
 
 
 def reset_cache() -> None:
-    """Drop the cached feed — used by tests."""
-    global _cached, _cached_at, _failed_at
+    """Drop the cached answers — used by tests."""
+    global _cached, _cached_at, _failed_at, _toe_days, _toe_at, _toe_failures, _toe_paused_until
     _cached, _cached_at, _failed_at = None, 0.0, float("-inf")
+    _toe_days, _toe_at, _toe_failures, _toe_paused_until = None, 0.0, 0, float("-inf")
 
 
 __all__ = [
     "Day",
+    "Days",
     "SECONDS_PER_DAY",
     "fetch_raw",
     "get_day",
     "group_label",
+    "load_days",
     "parse_day",
     "primary_group",
     "reset_cache",

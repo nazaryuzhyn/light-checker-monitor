@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -18,7 +19,19 @@ class Settings(BaseSettings):
         "/main/data/Ternopiloblenerho.json"
     )
 
+    # The household's address in the oblenergo's own schedule service, as ids from
+    # poweron.toe.com.ua. With all three set it is the main schedule source, and
+    # SCHEDULE_URL serves until it first answers or after two hours without an answer.
+    TOE_CITY_ID: int | None = None
+    TOE_STREET_ID: int | None = None
+    TOE_BUILDING: str | None = None
+
     model_config = {"env_file": ".env", "extra": "ignore"}
+
+    @field_validator("TOE_CITY_ID", "TOE_STREET_ID", "TOE_BUILDING", mode="before")
+    @classmethod
+    def _empty_is_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
 
     @property
     def outage_group(self) -> str | None:

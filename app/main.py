@@ -5,15 +5,26 @@ from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI
 
 from app.bot.setup import setup_bot, shutdown_bot
+from app.config import settings
 from app.database import Base, engine
 from app.logging_config import configure_logging
 from app.routes import esp, status
 from app.services.monitor import monitor_power
+from app.services.schedule import toe
 from app.services.schedule_watch import watch_schedule
 from app.state import power_state
 
 configure_logging()
 log = logging.getLogger(__name__)
+
+
+def _log_schedule_source() -> None:
+    if toe.address_path():
+        log.info("Schedule source: the oblenergo for the configured address, the feed as a fallback")
+        return
+    log.info("Schedule source: the community feed (no oblenergo address set)")
+    if any((settings.TOE_CITY_ID, settings.TOE_STREET_ID, settings.TOE_BUILDING)):
+        log.warning("The oblenergo address is only partly set (TOE_CITY_ID, TOE_STREET_ID, TOE_BUILDING)")
 
 
 @asynccontextmanager
@@ -29,6 +40,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(watch_schedule(application.bot)),
     ]
     log.info("Started: bot polling, power monitor and schedule watch are running")
+    _log_schedule_source()
 
     try:
         yield

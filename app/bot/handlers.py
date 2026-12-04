@@ -30,7 +30,7 @@ from app.bot.keyboard import (
 from app.core.timeutil import now_kyiv
 from app.database import async_session
 from app.services.schedule import DaySchedule, render_day_png
-from app.services.schedule.source import Day, fetch_raw, parse_day
+from app.services.schedule.source import Day, load_days
 from app.services.subscriber import add_subscriber, get_muted, remove_subscriber, toggle_notice
 from app.state import power_state
 
@@ -68,11 +68,11 @@ def _remember(key: tuple, sent: Message | bool) -> None:
 
 async def _resolve(day: Day) -> tuple[DaySchedule | None, str | None]:
     """Return the day's schedule, or the reason there is nothing to show."""
-    raw = await fetch_raw()
-    if raw is None:
+    days = await load_days()
+    if days is None:
         return None, texts.schedule_unavailable()
 
-    schedule = parse_day(raw, day)
+    schedule = days[day]
     if schedule is None:
         return None, texts.schedule_missing(day)
     return schedule, None

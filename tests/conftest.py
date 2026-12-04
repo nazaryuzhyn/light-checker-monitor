@@ -43,6 +43,15 @@ def midnight_today_ts() -> int:
 
 
 @pytest.fixture(autouse=True)
+def _no_oblenergo_address(monkeypatch):
+    """Tests never reach the live service, whatever address a local .env holds."""
+    from app.config import settings
+
+    for name in ("TOE_CITY_ID", "TOE_STREET_ID", "TOE_BUILDING"):
+        monkeypatch.setattr(settings, name, None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_feed_cache():
     from app.services.schedule.source import reset_cache
 

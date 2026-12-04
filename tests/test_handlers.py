@@ -7,6 +7,7 @@ from conftest import midnight_today_ts
 
 from app.bot import handlers
 from app.core.timeutil import now_kyiv
+from app.services.schedule import source
 from app.services.schedule.source import SECONDS_PER_DAY
 
 HOURS_ALL_ON = {str(h): "yes" for h in range(1, 25)}
@@ -25,7 +26,7 @@ def _forget_photos():
 
 def test_the_same_picture_is_sent_again_without_uploading(monkeypatch):
     raw = feed_with({str(midnight_today_ts()): {"GPV5.2": dict(HOURS_ALL_ON)}})
-    monkeypatch.setattr(handlers, "fetch_raw", AsyncMock(return_value=raw))
+    monkeypatch.setattr(source, "fetch_raw", AsyncMock(return_value=raw))
     moment = now_kyiv().replace(hour=10, minute=47)
     monkeypatch.setattr(handlers, "now_kyiv", lambda: moment)
     renders = []
@@ -45,7 +46,7 @@ def test_the_same_picture_is_sent_again_without_uploading(monkeypatch):
 def test_schedule_button_opens_tomorrow_when_today_is_missing(monkeypatch):
     tomorrow_key = str(midnight_today_ts() + SECONDS_PER_DAY)
     raw = feed_with({tomorrow_key: {"GPV5.2": dict(HOURS_ALL_ON)}})
-    monkeypatch.setattr(handlers, "fetch_raw", AsyncMock(return_value=raw))
+    monkeypatch.setattr(source, "fetch_raw", AsyncMock(return_value=raw))
     message = AsyncMock()
 
     asyncio.run(handlers._reply_schedule(message))
@@ -55,7 +56,7 @@ def test_schedule_button_opens_tomorrow_when_today_is_missing(monkeypatch):
 
 
 def test_schedule_button_explains_when_neither_day_is_published(monkeypatch):
-    monkeypatch.setattr(handlers, "fetch_raw", AsyncMock(return_value=feed_with({})))
+    monkeypatch.setattr(source, "fetch_raw", AsyncMock(return_value=feed_with({})))
     message = AsyncMock()
 
     asyncio.run(handlers._reply_schedule(message))
