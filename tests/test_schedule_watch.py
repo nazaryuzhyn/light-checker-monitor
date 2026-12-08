@@ -14,24 +14,86 @@ DAY = schedule((ON, 13), (MAYBE, 0.5), (OFF, 4), (MAYBE, 0.5), (ON, 6))
 def test_a_new_day_is_announced_once():
     seen = {}
 
-    assert schedule_notices(seen, [DAY]) == [
+    assert schedule_notices(seen, [DAY], at(9)) == [
         "📅 *Зʼявився графік на сьогодні*\n\nБез світла:\n• 13:30 – 17:30 · можливо з 13:00 до 18:00"
     ]
-    assert schedule_notices(seen, [DAY]) == []
+    assert schedule_notices(seen, [DAY], at(9)) == []
 
 
 def test_a_changed_day_is_announced():
     seen = {DAY.day: ("feed", schedule((ON, 24)).levels)}
 
-    assert schedule_notices(seen, [DAY]) == [
+    assert schedule_notices(seen, [DAY], at(9)) == [
         "🔄 *Графік на сьогодні змінився*\n\nБез світла:\n• 13:30 – 17:30 · можливо з 13:00 до 18:00"
     ]
 
 
 def test_a_day_without_outages_says_so():
-    assert schedule_notices({}, [schedule((ON, 24), is_today=False)]) == [
+    assert schedule_notices({}, [schedule((ON, 24), is_today=False)], at(21)) == [
         "📅 *Зʼявився графік на завтра*\n\nВідключень не заплановано"
     ]
+
+
+# 08.12.2026: the morning outage was over when the evening one was moved, then cancelled.
+MORNING = ((ON, 9), (MAYBE, 0.5), (OFF, 2), (MAYBE, 0.5))
+EVENING_MOVED = schedule(*MORNING, (ON, 8.5), (MAYBE, 0.5), (OFF, 1), (MAYBE, 0.5), (ON, 1.5))
+EVENING_CANCELLED = schedule(*MORNING, (ON, 12))
+
+
+def test_outages_already_over_are_left_out_of_todays_notice():
+    seen = {DAY.day: ("feed", EVENING_CANCELLED.levels)}
+
+    assert schedule_notices(seen, [EVENING_MOVED], at(20, 20)) == [
+        "🔄 *Графік на сьогодні змінився*\n\nБез світла:\n• 21:00 – 22:00 · можливо з 20:30 до 22:30"
+    ]
+
+
+def test_cancelling_the_last_outage_says_none_are_left_today():
+    seen = {DAY.day: ("feed", EVENING_MOVED.levels)}
+
+    assert schedule_notices(seen, [EVENING_CANCELLED], at(20, 50)) == [
+        "🔄 *Графік на сьогодні змінився*\n\nДо кінця доби відключень не заплановано"
+    ]
+
+
+def test_an_ongoing_outage_stays_in_the_notice_until_its_last_possible_half_hour():
+    seen = {DAY.day: ("feed", schedule((ON, 24)).levels)}
+
+    assert "• 13:30 – 17:30" in schedule_notices(dict(seen), [DAY], at(17, 59))[0]
+    assert schedule_notices(dict(seen), [DAY], at(18)) == []
+
+
+def test_an_outage_is_over_at_its_last_possible_minute():
+    # The morning outage may last until 12:00.
+    assert "• 09:30 – 11:30" in schedule_notices({}, [EVENING_CANCELLED], at(11, 59))[0]
+    assert schedule_notices({}, [EVENING_CANCELLED], at(12)) == [
+        "📅 *Зʼявився графік на сьогодні*\n\nДо кінця доби відключень не заплановано"
+    ]
+
+
+def test_tomorrows_notice_lists_the_whole_day_whatever_the_hour():
+    tomorrow = replace(EVENING_MOVED, is_today=False)
+    seen = {tomorrow.day: ("feed", EVENING_CANCELLED.levels)}
+
+    [notice] = schedule_notices(seen, [tomorrow], at(23, 50))
+    assert "• 09:30 – 11:30" in notice and "• 21:00 – 22:00" in notice
+
+
+def test_a_change_only_in_past_hours_is_not_announced():
+    seen = {DAY.day: ("feed", EVENING_MOVED.levels)}
+    rewritten = replace(EVENING_MOVED, levels=(ON,) * 24 + EVENING_MOVED.levels[24:])
+
+    assert schedule_notices(seen, [rewritten], at(12)) == []
+    assert seen[DAY.day] == ("feed", rewritten.levels)
+
+
+def test_a_switch_of_source_ignores_past_hours_and_still_forgives_guesses():
+    # 13:30 is the guessed half of the hour whose "maybe" half, 13:00, is already past.
+    guessed = DAY.levels[:27] + (ON,) + DAY.levels[28:]
+    past_differs = (OFF,) * 4 + guessed[4:]
+    mine = replace(DAY, source="oblenergo")
+
+    assert schedule_notices({DAY.day: ("feed", past_differs)}, [mine], at(13, 30)) == []
 
 
 def test_the_reminder_is_due_half_an_hour_before_the_earliest_possible_start():
@@ -69,13 +131,11 @@ def test_a_switch_of_source_is_not_announced_as_a_change(monkeypatch):
     from app.services import schedule_watch
     from app.services.schedule.source import Days
 
-    from app.core.timeutil import now_kyiv
-
-    today = replace(DAY, day=now_kyiv().date())
+    monkeypatch.setattr(schedule_watch, "now_kyiv", lambda: at(9))
     # The feed's guess at 13:30 came out as light; the oblenergo has it off.
-    feed_day = replace(today, levels=today.levels[:27] + (ON,) + today.levels[28:])
-    mine = replace(today, source="oblenergo")
-    tomorrow = replace(mine, day=today.day + timedelta(days=1), is_today=False)
+    feed_day = replace(DAY, levels=DAY.levels[:27] + (ON,) + DAY.levels[28:])
+    mine = replace(DAY, source="oblenergo")
+    tomorrow = replace(mine, day=DAY.day + timedelta(days=1), is_today=False)
     changed = replace(mine, levels=schedule((ON, 20), (OFF, 2), (ON, 2)).levels)
     answers = [
         Days(feed_day, None),
@@ -103,11 +163,11 @@ def test_a_day_the_new_source_publishes_later_is_not_a_change(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock
 
-    from app.core.timeutil import now_kyiv
     from app.services import schedule_watch
     from app.services.schedule.source import Days
 
-    mine = replace(DAY, day=now_kyiv().date(), source="oblenergo")
+    monkeypatch.setattr(schedule_watch, "now_kyiv", lambda: at(9))
+    mine = replace(DAY, source="oblenergo")
     tomorrow = replace(mine, day=mine.day + timedelta(days=1), is_today=False)
     # Each differs from the oblenergo's only in a half the feed has to guess.
     feed_today = replace(mine, source="feed", levels=mine.levels[:34] + (ON,) + mine.levels[35:])
@@ -132,7 +192,9 @@ def test_a_real_change_made_while_on_the_other_source_is_announced():
     seen = {DAY.day: ("feed", feed.levels)}
     cancelled = replace(DAY, levels=(ON,) * 48, source="oblenergo")
 
-    assert schedule_notices(seen, [cancelled]) == ["🔄 *Графік на сьогодні змінився*\n\nВідключень не заплановано"]
+    assert schedule_notices(seen, [cancelled], at(17)) == [
+        "🔄 *Графік на сьогодні змінився*\n\nДо кінця доби відключень не заплановано"
+    ]
 
 
 def test_only_the_guessed_halves_are_forgiven():

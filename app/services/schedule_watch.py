@@ -29,36 +29,38 @@ def outage_start(schedule: DaySchedule, outage: Outage) -> datetime:
     return midnight + timedelta(minutes=outage.start * MINUTES_PER_SLOT)
 
 
-def differs_beyond_guesses(feed: Levels, other: Levels) -> bool:
+def differs_beyond_guesses(feed: Levels, other: Levels, since: int = 0) -> bool:
     """Whether the oblenergo's reading differs from the feed's in more than its guesses.
 
     The feed names only one half of an hour that has a "maybe" half; the other half is
     worked out by the reader and may come out otherwise than the oblenergo has it.
     """
     return any(
-        x != y and not (feed[i ^ 1] is PowerLevel.MAYBE and x is not PowerLevel.MAYBE)
-        for i, (x, y) in enumerate(zip(feed, other))
+        feed[i] != other[i] and not (feed[i ^ 1] is PowerLevel.MAYBE and feed[i] is not PowerLevel.MAYBE)
+        for i in range(since, len(feed))
     )
 
 
-def schedule_notices(seen: dict[date, Seen], schedules: list[DaySchedule]) -> list[str]:
+def schedule_notices(seen: dict[date, Seen], schedules: list[DaySchedule], now: datetime) -> list[str]:
     """Messages for days that appeared or changed since the last look; updates `seen`.
 
+    A change only in hours already past is not news.
     When a day moves to the other source, a difference only in the guessed halves is
     the two readings, not news; anything more is a real change made meanwhile.
     """
     notices = []
     for schedule in schedules:
         before = seen.get(schedule.day)
+        since = schedule.first_slot_ahead(now)
         if before is None:
-            notices.append(texts.schedule_published(schedule))
+            notices.append(texts.schedule_published(schedule, now))
         elif before[0] == schedule.source:
-            if before[1] != schedule.levels:
-                notices.append(texts.schedule_changed(schedule))
+            if before[1][since:] != schedule.levels[since:]:
+                notices.append(texts.schedule_changed(schedule, now))
         else:
             feed, other = (before[1], schedule.levels) if before[0] == "feed" else (schedule.levels, before[1])
-            if differs_beyond_guesses(feed, other):
-                notices.append(texts.schedule_changed(schedule))
+            if differs_beyond_guesses(feed, other, since):
+                notices.append(texts.schedule_changed(schedule, now))
         seen[schedule.day] = (schedule.source, schedule.levels)
     return notices
 
@@ -96,7 +98,7 @@ async def watch_schedule(bot: Bot) -> None:
             if seen is None:
                 seen = {s.day: (s.source, s.levels) for s in schedules}  # first look after a start
             else:
-                for message in schedule_notices(seen, schedules):
+                for message in schedule_notices(seen, schedules, now_kyiv()):
                     await notify_all(bot, message, Notice.SCHEDULE_CHANGES)
 
             now = now_kyiv()

@@ -183,10 +183,11 @@ def _outage_line(outage: Outage) -> str:
     return outage.range_label
 
 
-def _outage_list(schedule: DaySchedule) -> str:
-    if not schedule.has_outages:
-        return "Відключень не заплановано"
-    lines = (f"• {_outage_line(outage)}" for outage in schedule.outages)
+def _outage_list(schedule: DaySchedule, now: datetime) -> str:
+    ahead = schedule.outages_ahead(now)
+    if not ahead:
+        return "До кінця доби відключень не заплановано" if schedule.is_today else "Відключень не заплановано"
+    lines = (f"• {_outage_line(outage)}" for outage in ahead)
     return "\n".join(["Без світла:", *lines])
 
 
@@ -194,12 +195,12 @@ def _day_name(schedule: DaySchedule) -> str:
     return DAY_NAMES["today" if schedule.is_today else "tomorrow"]
 
 
-def schedule_published(schedule: DaySchedule) -> str:
-    return f"📅 *Зʼявився графік на {_day_name(schedule)}*\n\n{_outage_list(schedule)}"
+def schedule_published(schedule: DaySchedule, now: datetime) -> str:
+    return f"📅 *Зʼявився графік на {_day_name(schedule)}*\n\n{_outage_list(schedule, now)}"
 
 
-def schedule_changed(schedule: DaySchedule) -> str:
-    return f"🔄 *Графік на {_day_name(schedule)} змінився*\n\n{_outage_list(schedule)}"
+def schedule_changed(schedule: DaySchedule, now: datetime) -> str:
+    return f"🔄 *Графік на {_day_name(schedule)} змінився*\n\n{_outage_list(schedule, now)}"
 
 
 def outage_reminder(outage: Outage) -> str:

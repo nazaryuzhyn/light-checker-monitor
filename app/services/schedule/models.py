@@ -205,3 +205,11 @@ class DaySchedule:
 
     def next_outage(self, slot: int) -> Outage | None:
         return next((o for o in self.outages if o.start > slot), None)
+
+    def first_slot_ahead(self, now: datetime) -> int:
+        """The current half hour for today, the whole day for tomorrow."""
+        return slot_of(now) if self.is_today else 0
+
+    def outages_ahead(self, now: datetime) -> tuple[Outage, ...]:
+        """Outages that are not over yet, the ongoing one included."""
+        return tuple(o for o in self.outages if o.end > self.first_slot_ahead(now))
